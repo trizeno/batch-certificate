@@ -1,12 +1,19 @@
-"""Trizeno — see README.md. Python 3.9+ standard library only."""
+"""Trizeno — see README.md. Python 3.9+, data persisted in MongoDB (pymongo)."""
 # ---------------------------------------------------------------------------
-# Minimal HTTP/JSON plumbing (Python standard library only, no randomness).
+# HTTP/JSON plumbing and MongoDB helpers. No randomness, no clock reads.
 # ---------------------------------------------------------------------------
 import argparse
 import json
+import os
 import re
 from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+DEFAULT_MONGODB_URI = "mongodb://localhost:27017"
+HIDDEN = {"_id": 0, "_seq": 0}   # internal fields never returned by the API
 
 
 class ApiError(Exception):
@@ -50,13 +57,51 @@ def r2(x):
     return round(x + 0.0, 2)
 
 
+class MongoStore:
+    """Thin layer over one MongoDB database.
+
+    * Every document's `_id` is its business id (e.g. BATCH-0001).
+    * `_seq` keeps creation order; lists are sorted by it.
+    * Ids come from the `counters` collection ($inc), so they are sequential
+      and survive restarts.
+    """
+    COLLECTIONS = ()
+
+    def __init__(self, db):
+        self.db = db
+        self.ensure_indexes()
+
+    def ensure_indexes(self):
+        pass
+
+    def reset(self):
+        for name in self.COLLECTIONS + ("counters",):
+            self.db[name].drop()
+        self.ensure_indexes()
+
+    def next_seq(self, counter):
+        doc = self.db.counters.find_one_and_update(
+            {"_id": counter}, {"$inc": {"seq": 1}}, upsert=True, return_document=ReturnDocument.AFTER)
+        return doc["seq"]
+
+    def insert(self, collection, doc_id, seq, doc):
+        self.db[collection].insert_one(dict(doc, _id=doc_id, _seq=seq))
+        return doc
+
+    def get(self, collection, doc_id):
+        return self.db[collection].find_one({"_id": doc_id}, HIDDEN)
+
+    def find(self, collection, query=None):
+        return list(self.db[collection].find(query or {}, HIDDEN).sort("_seq", 1))
+
+
 def make_handler(routes, store):
     compiled = [(m, re.compile("^" + p + "$"), fn) for m, p, fn in routes]
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "Trizeno/1.0"
+        server_version = "Trizeno/1.1"
 
-        def log_message(self, fmt, *args):  # keep output quiet and deterministic
+        def log_message(self, fmt, *args):  # keep output quiet
             pass
 
         def _send(self, status, payload):
@@ -95,6 +140,9 @@ def make_handler(routes, store):
                 raise ApiError(404, "not_found", f"no route for {path}")
             except ApiError as e:
                 self._send(e.status, {"error": {"code": e.code, "message": e.message}})
+            except PyMongoError as e:
+                self._send(503, {"error": {"code": "database_unavailable",
+                                           "message": f"MongoDB error: {e.__class__.__name__}"}})
 
         def do_GET(self):
             self._dispatch("GET")
@@ -105,20 +153,28 @@ def make_handler(routes, store):
     return Handler
 
 
-def make_server(routes, store_factory, seed_fn, port, seed):
-    store = store_factory()
-    if seed:
-        seed_fn(store)
-    return HTTPServer(("127.0.0.1", port), make_handler(routes, store))
+def build_server(routes, store, port, host="127.0.0.1"):
+    return HTTPServer((host, port), make_handler(routes, store))
 
 
-def main(name, routes, store_factory, seed_fn, default_port):
+def main(name, routes, store_cls, seed_fn, default_port, default_db):
     ap = argparse.ArgumentParser(description=name)
-    ap.add_argument("--port", type=int, default=default_port)
-    ap.add_argument("--seed", action="store_true", help="load the deterministic sample data")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", default_port)))
+    ap.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    ap.add_argument("--mongodb-uri", default=os.environ.get("MONGODB_URI", DEFAULT_MONGODB_URI))
+    ap.add_argument("--db", default=os.environ.get("MONGODB_DB", default_db))
+    ap.add_argument("--seed", action="store_true",
+                    help="DROP this app's collections, then load the deterministic sample data")
     args = ap.parse_args()
-    srv = make_server(routes, store_factory, seed_fn, args.port, args.seed)
-    print(f"{name} listening on http://127.0.0.1:{args.port} (seed={'on' if args.seed else 'off'})")
+    client = MongoClient(args.mongodb_uri, serverSelectionTimeoutMS=5000)
+    client.admin.command("ping")  # fail fast if MongoDB is unreachable
+    store = store_cls(client[args.db])
+    if args.seed:
+        store.reset()
+        seed_fn(store)
+    srv = build_server(routes, store, args.port, args.host)
+    print(f"{name} listening on http://{args.host}:{args.port} "
+          f"(db={args.db}, seed={'on' if args.seed else 'off'})")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -128,8 +184,12 @@ def main(name, routes, store_factory, seed_fn, default_port):
 # ---------------------------------------------------------------------------
 # Domain: ONE-TO-ONE  —  Milk Batch  <->  Quality Certificate
 # Every batch can have at most one certificate; every certificate belongs to
-# exactly one batch. The certificate id is derived from the batch id.
+# exactly one batch. The certificate id is derived from the batch id, and a
+# unique index on certificates.batch_id enforces the rule in MongoDB.
 # ---------------------------------------------------------------------------
+
+DEFAULT_DB = "trizeno_batch_certificate"
+
 
 def grade_for(batch):
     """Deterministic grading rules (see README)."""
@@ -141,16 +201,15 @@ def grade_for(batch):
     return "REJECTED"
 
 
-class Store:
-    def __init__(self):
-        self.batches = {}        # batch_id -> batch
-        self.certificates = {}   # certificate_id -> certificate
-        self.next_batch = 1
+class Store(MongoStore):
+    COLLECTIONS = ("batches", "certificates")
+
+    def ensure_indexes(self):
+        self.db.certificates.create_index("batch_id", unique=True)
 
 
 def create_batch(store, body):
     batch = {
-        "batch_id": f"BATCH-{store.next_batch:04d}",
         "farm_code": field(body, "farm_code", "str"),
         "collected_on": field(body, "collected_on", "date"),
         "volume_liters": field(body, "volume_liters", "positive"),
@@ -159,19 +218,20 @@ def create_batch(store, body):
         "bacteria_cfu_per_ml": field(body, "bacteria_cfu_per_ml", "non_negative_int"),
         "certificate_id": None,
     }
-    store.next_batch += 1
-    store.batches[batch["batch_id"]] = batch
-    return 201, batch
+    seq = store.next_seq("batch")   # allocated only after validation passes
+    batch = {"batch_id": f"BATCH-{seq:04d}", **batch}
+    return 201, store.insert("batches", batch["batch_id"], seq, batch)
 
 
 def list_batches(store, body):
-    return 200, {"batches": list(store.batches.values())}
+    return 200, {"batches": store.find("batches")}
 
 
 def get_batch(store, batch_id, body):
-    if batch_id not in store.batches:
+    batch = store.get("batches", batch_id)
+    if batch is None:
         raise not_found("batch", batch_id)
-    return 200, store.batches[batch_id]
+    return 200, batch
 
 
 def issue_certificate(store, batch_id, body):
@@ -179,45 +239,53 @@ def issue_certificate(store, batch_id, body):
     if batch["certificate_id"]:
         raise ApiError(409, "already_certified",
                        f"batch '{batch_id}' already has certificate '{batch['certificate_id']}'")
-    cert_id = "QC-" + batch_id.split("-", 1)[1]
+    inspector = field(body, "inspector", "str")
+    issued_on = field(body, "issued_on", "date")
+    if issued_on < batch["collected_on"]:
+        raise ApiError(422, "invalid_date", "'issued_on' cannot be before the batch 'collected_on' date")
+    number = batch_id.split("-", 1)[1]
     cert = {
-        "certificate_id": cert_id,
+        "certificate_id": f"QC-{number}",
         "batch_id": batch_id,
-        "inspector": field(body, "inspector", "str"),
-        "issued_on": field(body, "issued_on", "date"),
+        "inspector": inspector,
+        "issued_on": issued_on,
         "grade": grade_for(batch),
     }
-    if cert["issued_on"] < batch["collected_on"]:
-        raise ApiError(422, "invalid_date", "'issued_on' cannot be before the batch 'collected_on' date")
-    store.certificates[cert_id] = cert
-    batch["certificate_id"] = cert_id
+    try:
+        store.insert("certificates", cert["certificate_id"], int(number), cert)
+    except DuplicateKeyError:
+        raise ApiError(409, "already_certified", f"batch '{batch_id}' already has a certificate")
+    store.db.batches.update_one({"_id": batch_id}, {"$set": {"certificate_id": cert["certificate_id"]}})
     return 201, cert
 
 
 def list_certificates(store, body):
-    return 200, {"certificates": list(store.certificates.values())}
+    return 200, {"certificates": store.find("certificates")}
 
 
 def get_certificate(store, cert_id, body):
-    if cert_id not in store.certificates:
+    cert = store.get("certificates", cert_id)
+    if cert is None:
         raise not_found("certificate", cert_id)
-    return 200, store.certificates[cert_id]
+    return 200, cert
 
 
 def lineage_from_batch(store, batch_id, body):
     batch = get_batch(store, batch_id, body)[1]
-    cert = store.certificates.get(batch["certificate_id"])
+    cert = store.get("certificates", batch["certificate_id"]) if batch["certificate_id"] else None
     return 200, {"relationship": "one-to-one", "batch": batch, "certificate": cert}
 
 
 def lineage_from_certificate(store, cert_id, body):
     cert = get_certificate(store, cert_id, body)[1]
     return 200, {"relationship": "one-to-one", "certificate": cert,
-                 "batch": store.batches[cert["batch_id"]]}
+                 "batch": store.get("batches", cert["batch_id"])}
 
 
 def health(store, body):
-    return 200, {"status": "ok", "app": "trizeno-batch-certificate", "relationship": "one-to-one"}
+    store.db.command("ping")
+    return 200, {"status": "ok", "app": "trizeno-batch-certificate", "relationship": "one-to-one",
+                 "database": "mongodb"}
 
 
 ROUTES = [
@@ -245,9 +313,5 @@ def seed(store):
     issue_certificate(store, "BATCH-0002", body={"inspector": "R. Iyer", "issued_on": "2026-12-02"})
 
 
-def create_server(port=8001, seed_data=False):
-    return make_server(ROUTES, Store, seed, port, seed_data)
-
-
 if __name__ == "__main__":
-    main("Trizeno Batch Certificate (one-to-one)", ROUTES, Store, seed, 8001)
+    main("Trizeno Batch Certificate (one-to-one)", ROUTES, Store, seed, 8001, DEFAULT_DB)

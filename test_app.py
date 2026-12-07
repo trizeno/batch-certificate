@@ -1,18 +1,44 @@
-"""Tests for this app. Run with:  python -m unittest -v"""
+"""Tests for this app. Run with:  python -m unittest -v
+
+By default the tests use `mongomock` (an in-memory MongoDB stand-in), so no
+server is needed. Set TRIZENO_TEST_MONGODB_URI to run them against a real
+MongoDB instead; they then use (and drop) the database named in TEST_DB.
+"""
 import json
+import os
 import threading
 import unittest
 import urllib.error
 import urllib.request
 
-from app import create_server
+from app import DEFAULT_DB, ROUTES, Store, build_server, seed
+
+TEST_DB = DEFAULT_DB + "_test"
+
+
+def open_test_db():
+    uri = os.environ.get("TRIZENO_TEST_MONGODB_URI")
+    if uri:
+        from pymongo import MongoClient
+        return MongoClient(uri, serverSelectionTimeoutMS=10000)[TEST_DB]
+    import mongomock
+    return mongomock.MongoClient()[TEST_DB]
 
 
 class ApiTest(unittest.TestCase):
-    SEED = True
+    @classmethod
+    def setUpClass(cls):
+        cls.db = open_test_db()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.db.client.drop_database(TEST_DB)
 
     def setUp(self):
-        self.server = create_server(port=0, seed_data=self.SEED)
+        self.store = Store(self.db)
+        self.store.reset()
+        seed(self.store)
+        self.server = build_server(ROUTES, self.store, port=0)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -66,6 +92,31 @@ class OneToOneTest(ApiTest):
                                               "volume_liters": 100, "fat_pct": 3.6, "snf_pct": 8.6,
                                               "bacteria_cfu_per_ml": 1000})
         self.assertEqual((s, b["batch_id"]), (201, "BATCH-0004"))
+
+
+
+class PersistenceTest(ApiTest):
+    def test_data_survives_a_new_server_on_the_same_database(self):
+        self.call("POST", "/batches/BATCH-0003/certificate", {"inspector": "A. Shah", "issued_on": "2026-12-02"})
+        self.tearDown()
+        self.server = build_server(ROUTES, Store(self.db), port=0)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.assertEqual(self.call("GET", "/lineage/batch/BATCH-0003")[1]["certificate"]["certificate_id"], "QC-0003")
+        s, b = self.call("POST", "/batches", {"farm_code": "F", "collected_on": "2026-12-05", "volume_liters": 1,
+                                              "fat_pct": 1, "snf_pct": 1, "bacteria_cfu_per_ml": 1})
+        self.assertEqual(b["batch_id"], "BATCH-0004")
+
+    def test_failed_validation_does_not_consume_an_id(self):
+        self.call("POST", "/batches", {"farm_code": "F"})
+        s, b = self.call("POST", "/batches", {"farm_code": "F", "collected_on": "2026-12-05", "volume_liters": 1,
+                                              "fat_pct": 1, "snf_pct": 1, "bacteria_cfu_per_ml": 1})
+        self.assertEqual(b["batch_id"], "BATCH-0004")
+
+    def test_internal_fields_are_hidden(self):
+        b = self.call("GET", "/batches")[1]["batches"][0]
+        self.assertNotIn("_id", b)
+        self.assertNotIn("_seq", b)
 
 
 if __name__ == "__main__":

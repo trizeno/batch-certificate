@@ -1,11 +1,11 @@
 # Trizeno Batch Certificate — one-to-one lineage
 
-A small, deterministic HTTP service for **Trizeno**, a milk production and distribution system.
+A small, deterministic HTTP service backed by MongoDB for **Trizeno**, a milk production and distribution system.
 It demonstrates a **one-to-one (1:1)** data-lineage relationship: every **milk batch** can have exactly one
 **quality certificate**, and every certificate belongs to exactly one batch.
 
-- Language: Python 3.9+ (standard library only, no packages to install)
-- Storage: in memory (restarting the service clears it)
+- Language: Python 3.9+, one runtime dependency: `pymongo`
+- Storage: **MongoDB** (local server or MongoDB Atlas), database `trizeno_batch_certificate` by default
 - Default port: `8001`
 
 ---
@@ -71,6 +71,23 @@ How the 1:1 rule is enforced:
 | `issued_on` | date `YYYY-MM-DD` | Cannot be before the batch's `collected_on` |
 | `grade` | `A` \| `B` \| `REJECTED` | Calculated by the rules below, never supplied by the client |
 
+### Storage in MongoDB
+
+| Collection | Key | Indexes |
+|---|---|---|
+| `batches` | `_id` = `batch_id` | — |
+| `certificates` | `_id` = `certificate_id` | unique on `batch_id` (MongoDB itself refuses a second certificate for a batch) |
+| `counters` | `_id` = counter name (`batch`) | — |
+
+- Each document's `_id` is its business id, so a lookup by id is a primary-key read.
+- Each document also stores a hidden `_seq` number used to return lists in creation order.
+  `_id` and `_seq` are never returned by the API.
+- New ids come from the `counters` collection using an atomic `$inc`, so they stay sequential across
+  restarts and across processes. An id is only taken after the request passes validation, so a rejected
+  request never leaves a gap.
+- Derived values (totals, blends, remaining volume) are calculated from the stored documents on every read;
+  they are never stored, so they cannot go stale.
+
 ## 4. Deterministic rules
 
 The grade is a pure function of the batch readings. The same readings always give the same grade.
@@ -86,11 +103,48 @@ generated UUIDs: ids are sequential and all dates come from the request.
 
 ## 5. Running
 
+### 5.1 Install
+
 ```bash
-python app.py              # empty store on http://127.0.0.1:8001
-python app.py --seed       # with the sample data below
-python app.py --port 9001  # another port
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt          # pymongo
 ```
+
+For a `mongodb+srv://` (Atlas) connection string, `pymongo` also needs `dnspython`, which `pip install "pymongo[srv]"` adds.
+
+### 5.2 Configure
+
+Settings come from environment variables; each one can also be passed as a command-line flag.
+
+| Variable | Flag | Default | Meaning |
+|---|---|---|---|
+| `MONGODB_URI` | `--mongodb-uri` | `mongodb://localhost:27017` | MongoDB connection string |
+| `MONGODB_DB` | `--db` | `trizeno_batch_certificate` | Database name |
+| `PORT` | `--port` | `8001` | HTTP port |
+| `HOST` | `--host` | `127.0.0.1` | Interface to listen on (`0.0.0.0` in a container) |
+
+Keep credentials out of the code and out of git. Put them in your shell or in a local `.env` file (already in
+`.gitignore`), for example:
+
+```bash
+export MONGODB_URI='mongodb+srv://<user>:<password>@<cluster-host>/'
+```
+
+A local MongoDB for development:
+
+```bash
+docker run -d --name trizeno-mongo -p 27017:27017 mongo:7
+```
+
+### 5.3 Start
+
+```bash
+python app.py              # use whatever is already in the database
+python app.py --seed       # DROP this app's collections, then load the sample data below
+```
+
+The service pings MongoDB at start-up and exits with an error if it cannot connect. Data now survives restarts.
+`--seed` only touches this app's own collections (and its `counters`) in the configured database.
 
 ### Sample data (`--seed`)
 
@@ -119,7 +173,7 @@ All requests and responses are JSON. Send `Content-Type: application/json` on `P
 ### GET /health
 
 ```json
-{ "status": "ok", "app": "trizeno-batch-certificate", "relationship": "one-to-one" }
+{ "status": "ok", "app": "trizeno-batch-certificate", "relationship": "one-to-one", "database": "mongodb" }
 ```
 
 ### POST /batches
@@ -269,6 +323,7 @@ Every error has the same shape:
 | 400 | `validation_error` | A field is missing or has the wrong type or range |
 | 404 | `not_found` | Unknown batch, certificate or route |
 | 405 | `method_not_allowed` | Known path, wrong HTTP method |
+| 503 | `database_unavailable` | MongoDB could not be reached or returned an error |
 | 409 | `already_certified` | The batch already has a certificate |
 | 422 | `invalid_date` | `issued_on` is before the batch's `collected_on` |
 
@@ -286,16 +341,24 @@ curl -s localhost:8001/lineage/certificate/QC-0003
 ## 9. Tests
 
 ```bash
+pip install -r requirements.txt -r requirements-dev.txt
 python -m unittest -v
 ```
 
-The tests start the service on a free port with the seed data and check both lineage directions, the
-1:1 guard, grading, validation and id sequencing.
+By default the tests run against `mongomock`, an in-memory stand-in for MongoDB, so no server is needed.
+To run the same tests against a real MongoDB, set `TRIZENO_TEST_MONGODB_URI`. The tests then use the database
+`trizeno_batch_certificate_test`, reset it before each test and drop it at the end; they never touch `trizeno_batch_certificate`.
+
+```bash
+TRIZENO_TEST_MONGODB_URI='mongodb://localhost:27017' python -m unittest -v
+```
 
 ## 10. Files
 
 | File | Purpose |
 |---|---|
-| `app.py` | The whole service: HTTP plumbing, domain rules, routes, seed data |
-| `test_app.py` | Standard-library `unittest` suite |
+| `app.py` | The whole service: HTTP plumbing, MongoDB store, domain rules, routes, seed data |
+| `test_app.py` | `unittest` suite (mongomock by default, real MongoDB optional) |
+| `requirements.txt` | Runtime dependency (`pymongo`) |
+| `requirements-dev.txt` | Test dependency (`mongomock`) |
 | `README.md` | This document |
