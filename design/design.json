@@ -1,0 +1,63 @@
+{
+ "blocks": [
+  {
+   "id": "b1",
+   "name": "README text logic",
+   "goal": "Provide the pure README content fallback logic used by the page.",
+   "interface": "readmePageText(readmeContent: string|null) -> string; returns the README text, \"README.md not found\" for null, or \"README.md is empty\" for an empty string.",
+   "cases": [
+    "c1",
+    "c2",
+    "c3"
+   ],
+   "owns": [
+    "readme-page.mjs"
+   ]
+  },
+  {
+   "id": "b2",
+   "name": "Site",
+   "goal": "Put the README page in index.html; public/ contains no pages; server.mjs answers no paths. The page uses readmePageText from readme-page.mjs to display the README content without modifying README.md.",
+   "interface": "No exported functions; provides the browser page in index.html.",
+   "cases": [],
+   "owns": [
+    "index.html"
+   ]
+  }
+ ],
+ "joints": [
+  {
+   "id": "j1",
+   "blocks": [
+    "b1",
+    "b2"
+   ],
+   "cases": [
+    "j1-1"
+   ]
+  }
+ ],
+ "data": "The shared data is the README.md text as either a string containing the full file contents or null when the file is missing. The page passes this value to readmePageText and displays the returned string. README.md itself remains unchanged.",
+ "rules": [
+  {
+   "id": "r1",
+   "text": "The repo contains a new html file that displays the content of README.md."
+  },
+  {
+   "id": "r2",
+   "text": "The html page shows the full text content of README.md from the repo."
+  },
+  {
+   "id": "r3",
+   "text": "If README.md is missing from the repo, the page shows the text \"README.md not found\" in place of the content."
+  },
+  {
+   "id": "r4",
+   "text": "If README.md is empty, the page shows the text \"README.md is empty\" in place of the content."
+  },
+  {
+   "id": "r5",
+   "text": "The html page does not modify README.md."
+  }
+ ]
+}
