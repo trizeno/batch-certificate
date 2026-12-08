@@ -1,0 +1,34 @@
+[
+ {
+  "id": "c1",
+  "file": "readme-page.mjs",
+  "fn": "readmePageText",
+  "given": [
+   "# Project\n\nDescription"
+  ]
+ },
+ {
+  "id": "c2",
+  "file": "readme-page.mjs",
+  "fn": "readmePageText",
+  "given": [
+   null
+  ]
+ },
+ {
+  "id": "c3",
+  "file": "readme-page.mjs",
+  "fn": "readmePageText",
+  "given": [
+   ""
+  ]
+ },
+ {
+  "id": "j1-1",
+  "file": "readme-page.mjs",
+  "fn": "readmePageText",
+  "given": [
+   "Project README"
+  ]
+ }
+]
